@@ -136,3 +136,53 @@ test('public clients skip revocation where the server only revokes for confident
  assert.deepEqual(urls,['https://todoist.com/api/v1/revoke']);
  assert.equal(headers[0],`Basic ${Buffer.from('tdd:s').toString('base64')}`);
 });
+
+test('MCP initialize omits MCP-Protocol-Version header, proposes 2025-11-25, and sends negotiated version afterwards',async()=>{
+ const requests:{method:string;protocolHeader:string|null;sessionHeader:string|null;hasParams:boolean;proposed?:string}[]=[];
+ const fetcher=async(_url:any,init:any)=>{
+  const headers=new Headers(init.headers);
+  const body=JSON.parse(init.body);
+  requests.push({
+   method:body.method,
+   protocolHeader:headers.get('mcp-protocol-version'),
+   sessionHeader:headers.get('mcp-session-id'),
+   hasParams:'params' in body,
+   proposed:body.params?.protocolVersion,
+  });
+  if(body.method==='initialize'){
+   // Servers such as WordPress.com reject 2025-03-26 in MCP-Protocol-Version before negotiation.
+   if(headers.get('mcp-protocol-version')==='2025-03-26'){
+    return Response.json({jsonrpc:'2.0',id:body.id,error:{code:-32022,message:'Unsupported protocol version'}},{status:400});
+   }
+   return Response.json({jsonrpc:'2.0',id:body.id,result:{protocolVersion:'2025-11-25',capabilities:{tools:{}}}},{headers:{'mcp-session-id':'sess-wp'}});
+  }
+  if(body.method==='notifications/initialized')return new Response(null,{status:202});
+  if(body.method==='tools/list')return Response.json({jsonrpc:'2.0',id:body.id,result:{tools:[{name:'search',description:'Search tools',inputSchema:{type:'object'},annotations:{readOnlyHint:true}}]}});
+  return Response.json({jsonrpc:'2.0',id:body.id,result:{content:[{type:'text',text:'ok'}]}});
+ };
+ const tools=await new HostedMcp(fetcher as any,'notion').tools({accessToken:'tok'});
+ assert.deepEqual(tools.map(t=>t.name),['notion.search']);
+ assert.deepEqual(requests,[
+  {method:'initialize',protocolHeader:null,sessionHeader:null,hasParams:true,proposed:'2025-11-25'},
+  {method:'notifications/initialized',protocolHeader:'2025-11-25',sessionHeader:'sess-wp',hasParams:false,proposed:undefined},
+  {method:'tools/list',protocolHeader:'2025-11-25',sessionHeader:'sess-wp',hasParams:true,proposed:undefined},
+ ]);
+});
+
+test('JSON-RPC and REST upstream failures keep their error code and message in details',async()=>{
+ const http400=new HostedMcp(async()=>Response.json({jsonrpc:'2.0',id:1,error:{code:-32022,message:'Unsupported protocol version'}},{status:400}),'notion');
+ await assert.rejects(()=>http400.tools({accessToken:'tok'}),(error:any)=>{
+  assert.equal(error.code,'upstream_error');
+  assert.equal(error.details.upstream_status,400);
+  assert.equal(error.details.upstream_error,'-32022');
+  assert.equal(error.details.upstream_error_description,'Unsupported protocol version');
+  return true;
+ });
+ const rpc200=new HostedMcp(async()=>Response.json({jsonrpc:'2.0',id:1,error:{code:-32602,message:'Invalid params'}},{status:200}),'notion');
+ await assert.rejects(()=>rpc200.tools({accessToken:'tok'}),(error:any)=>{
+  assert.equal(error.code,'mcp_protocol_error');
+  assert.equal(error.details.upstream_error,'-32602');
+  assert.equal(error.details.upstream_error_description,'Invalid params');
+  return true;
+ });
+});
