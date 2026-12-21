@@ -4,6 +4,16 @@ import { connector as definition, type AnyConnector, type ClientAuthMethod } fro
 
 export interface McpClient { clientId: string; clientSecret: string; authMethod: ClientAuthMethod }
 
+// A remote server can echo credentials or client metadata in any string field.
+// Only propagate the reserved JSON-RPC error range, never arbitrary error text.
+function rpcDetails(code: unknown) {
+  return typeof code === 'number' && Number.isInteger(code) && code >= -32768 && code <= -32000
+    ? { upstream_error: String(code) } : {};
+}
+
+const oauthErrors = new Set(['invalid_grant', 'invalid_client', 'invalid_request', 'invalid_scope',
+  'invalid_redirect_uri', 'invalid_client_metadata', 'unauthorized_client', 'unsupported_grant_type']);
+
 export class HostedMcp {
   constructor(private fetcher: Fetcher = fetch, private connector: AnyConnector = 'notion') {}
   private get spec() { return definition(this.connector).mcp!; }
@@ -24,10 +34,13 @@ export class HostedMcp {
     catch { throw new UpstreamError('upstream_unavailable'); }
     if (!response.ok) {
       const body = await response.json().catch(() => ({})) as any;
-      // OAuth error fields help administrators diagnose registration problems; they carry no secrets.
-      const describe = (value: unknown) => typeof value === 'string' ? value.slice(0, 300) : undefined;
-      throw new UpstreamError(body.error === 'invalid_grant' ? 'reauth_required' : 'upstream_error', response.status === 401 || body.error === 'invalid_grant' ? 401 : response.status === 429 ? 429 : 502,
-        { upstream_status: response.status, ...(describe(body.error) ? { upstream_error: describe(body.error) } : {}), ...(describe(body.error_description) ? { upstream_error_description: describe(body.error_description) } : {}) });
+      const error = body?.error;
+      const reauth = error === 'invalid_grant';
+      const status = response.status === 401 || reauth ? 401 : response.status === 429 ? 429 : 502;
+      throw new UpstreamError(reauth ? 'reauth_required' : 'upstream_error', status, {
+        upstream_status: response.status,
+        ...(oauthErrors.has(error) ? { upstream_error: error } : rpcDetails(error?.code)),
+      });
     }
     return response;
   }
@@ -72,11 +85,11 @@ export class HostedMcp {
   }
   private async session(credential: Credentials) {
     let sessionId: string | null = null;
-    let protocol = '2025-03-26';
+    let protocol: string | null = null;
     let sequence = 0;
-    const rpc = async (method: string, params: unknown, notification = false, limit = 4*1024*1024): Promise<any> => {
+    const rpc = async (method: string, params?: unknown, notification = false, limit = 4*1024*1024): Promise<any> => {
       const id = ++sequence;
-      const response = await this.request(this.endpoint, {method:'POST',headers:{...this.spec.headers,Authorization:`Bearer ${credential.accessToken}`,'Content-Type':'application/json',Accept:'application/json, text/event-stream','MCP-Protocol-Version':protocol,...(sessionId?{'Mcp-Session-Id':sessionId}:{})},body:JSON.stringify({jsonrpc:'2.0',...(notification?{}:{id}),method,params})});
+      const response = await this.request(this.endpoint, {method:'POST',headers:{...this.spec.headers,Authorization:`Bearer ${credential.accessToken}`,'Content-Type':'application/json',Accept:'application/json, text/event-stream',...(protocol?{'MCP-Protocol-Version':protocol}:{}),...(sessionId?{'Mcp-Session-Id':sessionId}:{})},body:JSON.stringify({jsonrpc:'2.0',...(notification?{}:{id}),method,...(params===undefined?{}:{params})})});
       sessionId = response.headers.get('mcp-session-id') || sessionId;
       if (notification) { await response.body?.cancel(); return; }
       // The server can keep an SSE response open. Stop reading at this RPC's response.
@@ -86,7 +99,7 @@ export class HostedMcp {
       const sse = response.headers.get('content-type')?.includes('text/event-stream');
       const unwrap = (value: any) => {
         if (value.id !== id || value.jsonrpc !== '2.0') throw new UpstreamError('invalid_mcp_response');
-        if (value.error) throw new UpstreamError('mcp_protocol_error');
+        if (value.error) throw new UpstreamError('mcp_protocol_error', 502, rpcDetails(value.error.code));
         if (!value.result) throw new UpstreamError('invalid_mcp_response');
         return value.result;
       };
@@ -110,10 +123,10 @@ export class HostedMcp {
         throw new UpstreamError('invalid_mcp_response');
       } finally { await reader.cancel().catch(()=>{}); }
     };
-    const initialized=await rpc('initialize',{protocolVersion:protocol,capabilities:{},clientInfo:{name:'connany',version:'0.1.0'}});
+    const initialized=await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'connany',version:'0.1.0'}});
     if (!['2024-11-05','2025-03-26','2025-06-18','2025-11-25'].includes(initialized.protocolVersion)) throw new UpstreamError('unsupported_mcp_version');
     protocol=initialized.protocolVersion;
-    await rpc('notifications/initialized',{},true);
+    await rpc('notifications/initialized',undefined,true);
     return rpc;
   }
   async tools(credential: Credentials) {

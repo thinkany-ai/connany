@@ -70,11 +70,11 @@ test('generic identity prefers userinfo, then id_token, then the JWT access toke
  await assert.rejects(()=>genericIdentity(new HostedMcp(async()=>new Response('{}',{status:401}),'posthog'),{accessToken:'x'},{},'PostHog'),{status:401});
 });
 
-test('registration failures keep the upstream OAuth error for administrators',async()=>{
+test('registration failures expose only a known OAuth code and status',async()=>{
  const rejecting=new HostedMcp(async()=>Response.json({error:'invalid_redirect_uri',error_description:'Redirect URI must use an allowed domain'},{status:400}),'atlassian');
  await assert.rejects(()=>rejecting.register('https://connany.example/oauth/atlassian/callback'),(error:any)=>{
   assert.equal(error.code,'upstream_error');assert.equal(error.details.upstream_status,400);
-  assert.equal(error.details.upstream_error,'invalid_redirect_uri');assert.equal(error.details.upstream_error_description,'Redirect URI must use an allowed domain');
+  assert.deepEqual(error.details,{upstream_status:400,upstream_error:'invalid_redirect_uri'});
   return true;
  });
 });
@@ -135,4 +135,72 @@ test('public clients skip revocation where the server only revokes for confident
  await new HostedMcp(fetcher as any,'todoist').revoke({clientId:'tdd',clientSecret:'s',authMethod:'client_secret_basic'},{accessToken:'a'});
  assert.deepEqual(urls,['https://todoist.com/api/v1/revoke']);
  assert.equal(headers[0],`Basic ${Buffer.from('tdd:s').toString('base64')}`);
+});
+
+test('MCP initialize omits MCP-Protocol-Version header, proposes 2025-11-25, and sends negotiated version afterwards',async()=>{
+ const requests:{method:string;protocolHeader:string|null;sessionHeader:string|null;hasParams:boolean;proposed?:string}[]=[];
+ const fetcher=async(_url:any,init:any)=>{
+  const headers=new Headers(init.headers);
+  const body=JSON.parse(init.body);
+  requests.push({
+   method:body.method,
+   protocolHeader:headers.get('mcp-protocol-version'),
+   sessionHeader:headers.get('mcp-session-id'),
+   hasParams:'params' in body,
+   proposed:body.params?.protocolVersion,
+  });
+  if(body.method==='initialize'){
+   return Response.json({jsonrpc:'2.0',id:body.id,result:{protocolVersion:'2025-06-18',capabilities:{tools:{}}}},{headers:{'mcp-session-id':'sess-wp'}});
+  }
+  if(body.method==='notifications/initialized')return new Response(null,{status:202});
+  if(body.method==='tools/list')return Response.json({jsonrpc:'2.0',id:body.id,result:{tools:[{name:'search',description:'Search tools',inputSchema:{type:'object'},annotations:{readOnlyHint:true}}]}});
+  return Response.json({jsonrpc:'2.0',id:body.id,result:{content:[{type:'text',text:'ok'}]}});
+ };
+ const tools=await new HostedMcp(fetcher as any,'notion').tools({accessToken:'tok'});
+ assert.deepEqual(tools.map(t=>t.name),['notion.search']);
+ assert.deepEqual(requests,[
+  {method:'initialize',protocolHeader:null,sessionHeader:null,hasParams:true,proposed:'2025-11-25'},
+  {method:'notifications/initialized',protocolHeader:'2025-06-18',sessionHeader:'sess-wp',hasParams:false,proposed:undefined},
+  {method:'tools/list',protocolHeader:'2025-06-18',sessionHeader:'sess-wp',hasParams:true,proposed:undefined},
+ ]);
+});
+
+test('HTTP and JSON-RPC failures keep bounded codes without echoed client details', async () => {
+  for (const status of [200, 400]) {
+    for (const code of [-32022, 'secret'.repeat(1000), 123456789]) {
+      const mcp = new HostedMcp(async () => Response.json({
+        jsonrpc: '2.0', id: 1, error: { code, message: 'Client connany is unsupported' },
+      }, { status }));
+      await assert.rejects(() => mcp.tools({ accessToken: 'tok' }), (error: any) => {
+        assert.equal(error.code, status === 200 ? 'mcp_protocol_error' : 'upstream_error');
+        assert.deepEqual(error.details, {
+          ...(status === 400 ? { upstream_status: 400 } : {}),
+          ...(code === -32022 ? { upstream_error: '-32022' } : {}),
+        });
+        return true;
+      });
+    }
+  }
+});
+
+test('token errors never return echoed credentials, including on refresh', async () => {
+  const client = { clientId: 'app', clientSecret: '', authMethod: 'none' as const };
+  for (const error of ['invalid_grant', 'untrusted', { message: 'echo' }]) {
+    const mcp = new HostedMcp(async (_url, init) => {
+      const token = new URLSearchParams(String(init?.body)).get('refresh_token');
+      return Response.json({ error, message: token, error_description: token, code: token }, { status: 400 });
+    });
+    const reauth = error === 'invalid_grant';
+    await assert.rejects(() => mcp.token(client, { grant_type: 'refresh_token', refresh_token: 'test-marker' }), (e: any) => {
+      assert.equal(e.code, reauth ? 'reauth_required' : 'upstream_error');
+      assert.deepEqual(e.details, reauth ? { upstream_status: 400, upstream_error: 'invalid_grant' } : { upstream_status: 400 });
+      return true;
+    });
+  }
+  const runtime = new ConnectorRuntime(config, async () =>
+    Response.json({ error: { message: 'echoed secret' } }, { status: 400 }));
+  await assert.rejects(() => runtime.refresh('slack', { accessToken: 'test', refreshToken: 'rt' }), (e: any) => {
+    assert.deepEqual(e.details, { upstream_status: 400 });
+    return true;
+  });
 });

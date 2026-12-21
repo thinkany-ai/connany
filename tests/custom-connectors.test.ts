@@ -38,7 +38,13 @@ test('server URLs must be https, credential-free and resolve publicly; the guard
 
 test('discovery follows the MCP authorization spec to a hosted-MCP style definition',async()=>{
  const {fetcher}=fakeServer();
- const server=await discoverServer(' https://feeds.example/mcp/ ',fetcher,publicLookup);
+ const server=await discoverServer(' https://feeds.example/mcp/ ',async (url, init) => {
+  if (init?.method === 'POST') {
+   assert.equal(new Headers(init.headers).has('mcp-protocol-version'),false);
+   assert.equal(JSON.parse(String(init.body)).params.protocolVersion,'2025-11-25');
+  }
+  return fetcher(url,init);
+ },publicLookup);
  assert.equal(server.url,'https://feeds.example/mcp');assert.equal(server.label,'Feeds');assert.equal(server.website,'https://feeds.example');
  assert.deepEqual(server.mcp,{origin:'https://feeds.example',endpoint:'/mcp',oauth:{authorize:'https://feeds.example/oauth/authorize',token:'https://feeds.example/oauth/token',register:'https://feeds.example/oauth/register'},scope:'feeds',clientAuth:'none',resource:'https://feeds.example/mcp'});
 });

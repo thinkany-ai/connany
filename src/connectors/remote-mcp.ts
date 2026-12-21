@@ -137,8 +137,8 @@ export async function discoverServer(raw: string, baseFetcher: Fetcher, lookup: 
   let probe: Response;
   try {
     probe = await fetcher(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': '2025-06-18' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'connany', version: '0.1.0' } } }) });
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'connany', version: '0.1.0' } } }) });
   } catch (error) { if (error instanceof AppError) throw error; throw new AppError('server_unreachable', 'The MCP server did not respond.', 422); }
   await probe.body?.cancel().catch(() => {});
   if (probe.ok) throw new AppError('server_auth_unsupported', 'This MCP server needs no sign-in; only servers that use OAuth sign-in can be added.', 422);

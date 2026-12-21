@@ -91,7 +91,7 @@ export class ConnectorRuntime {
       const status = response.status === 429 ? 429 : (!tokenRequest && response.status === 401) || authError ? 401 : 502;
       // Google and Zoho API errors explain themselves (API not enabled, no access to the property, unknown metric, invalid folder).
       const explanation = [body.error?.message, body.data?.moreInfo, body.status?.description].find(v => typeof v === 'string' && v);
-      const message = explanation ? explanation.slice(0, 500) : undefined;
+      const message = !tokenRequest && explanation ? explanation.slice(0, 500) : undefined;
       throw new UpstreamError(authError ? 'reauth_required' : 'upstream_error', status, { upstream_status: response.status, ...(message ? { upstream_message: message } : {}), ...(response.headers.get('retry-after') ? { retry_after: response.headers.get('retry-after') } : {}) });
     }
     return body;
