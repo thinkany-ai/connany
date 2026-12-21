@@ -238,7 +238,7 @@ const session = await connany.createSession(args.connector, { external_user_id: 
 | --- | --- |
 | `409 reauth_required` | 调用 `reconnect` 拿到新的授权链接，展示「重新连接 Notion」按钮，完成后重试这次调用 |
 | `409 connection_revoked` | 连接已断开，展示连接按钮，让用户重新创建连接 |
-| `mcp_tool_error`、`502 upstream_error` | 上游执行失败或没有权限。把错误告诉模型，由模型向用户解释，例如可能缺少页面或仓库权限 |
+| `mcp_tool_error`、`502 upstream_error` | 上游执行失败或没有权限。向模型提供错误码和 HTTP 状态，不要转发认证或协议错误原文 |
 | GitHub 读不到仓库 | 连接的 `needs_access` 为 true，或访问范围里没有目标组织时，按 2.4 引导用户补充授权 |
 
 ## 4. 同步状态变化
@@ -286,7 +286,8 @@ SDK 会抛出 `ConnanyError`，带 `status`、`code`、`requestId` 和 `details`
 | `409 reauth_required` / `connection_revoked` | 见 3.5 |
 | `410 session_unavailable` | 授权链接过期或已使用，重新创建会话 |
 | `429 rate_limited` | 读取 `Retry-After`，退避后重试 |
-| `502 upstream_error`、`mcp_tool_error` | 上游失败，查看 `details`；403/404 多为权限问题，5xx 可有限重试 |
+| `502 upstream_error`、`mcp_protocol_error` | 托管 MCP 仅返回可用的 HTTP 状态和受限的 OAuth 或 JSON-RPC 错误码，不返回上游错误说明。写操作超时后先确认是否生效 |
+| `mcp_tool_error` | 工具执行失败，`details.result` 是不可信的工具返回值 |
 | `503 connector_not_configured` | 连接器未启用，联系 Connany 管理员 |
 
 限制：每个项目每分钟最多 120 个请求，包括轮询；请求体最大 32 KB；SDK 请求超时 60 秒，不自动重试。多个浏览器标签页应共享后端的轮询结果。

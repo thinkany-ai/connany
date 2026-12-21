@@ -70,11 +70,11 @@ test('generic identity prefers userinfo, then id_token, then the JWT access toke
  await assert.rejects(()=>genericIdentity(new HostedMcp(async()=>new Response('{}',{status:401}),'posthog'),{accessToken:'x'},{},'PostHog'),{status:401});
 });
 
-test('registration failures keep the upstream OAuth error for administrators',async()=>{
+test('registration failures expose only a known OAuth code and status',async()=>{
  const rejecting=new HostedMcp(async()=>Response.json({error:'invalid_redirect_uri',error_description:'Redirect URI must use an allowed domain'},{status:400}),'atlassian');
  await assert.rejects(()=>rejecting.register('https://connany.example/oauth/atlassian/callback'),(error:any)=>{
   assert.equal(error.code,'upstream_error');assert.equal(error.details.upstream_status,400);
-  assert.equal(error.details.upstream_error,'invalid_redirect_uri');assert.equal(error.details.upstream_error_description,'Redirect URI must use an allowed domain');
+  assert.deepEqual(error.details,{upstream_status:400,upstream_error:'invalid_redirect_uri'});
   return true;
  });
 });
@@ -150,11 +150,7 @@ test('MCP initialize omits MCP-Protocol-Version header, proposes 2025-11-25, and
    proposed:body.params?.protocolVersion,
   });
   if(body.method==='initialize'){
-   // Servers such as WordPress.com reject 2025-03-26 in MCP-Protocol-Version before negotiation.
-   if(headers.get('mcp-protocol-version')==='2025-03-26'){
-    return Response.json({jsonrpc:'2.0',id:body.id,error:{code:-32022,message:'Unsupported protocol version'}},{status:400});
-   }
-   return Response.json({jsonrpc:'2.0',id:body.id,result:{protocolVersion:'2025-11-25',capabilities:{tools:{}}}},{headers:{'mcp-session-id':'sess-wp'}});
+   return Response.json({jsonrpc:'2.0',id:body.id,result:{protocolVersion:'2025-06-18',capabilities:{tools:{}}}},{headers:{'mcp-session-id':'sess-wp'}});
   }
   if(body.method==='notifications/initialized')return new Response(null,{status:202});
   if(body.method==='tools/list')return Response.json({jsonrpc:'2.0',id:body.id,result:{tools:[{name:'search',description:'Search tools',inputSchema:{type:'object'},annotations:{readOnlyHint:true}}]}});
@@ -164,25 +160,47 @@ test('MCP initialize omits MCP-Protocol-Version header, proposes 2025-11-25, and
  assert.deepEqual(tools.map(t=>t.name),['notion.search']);
  assert.deepEqual(requests,[
   {method:'initialize',protocolHeader:null,sessionHeader:null,hasParams:true,proposed:'2025-11-25'},
-  {method:'notifications/initialized',protocolHeader:'2025-11-25',sessionHeader:'sess-wp',hasParams:false,proposed:undefined},
-  {method:'tools/list',protocolHeader:'2025-11-25',sessionHeader:'sess-wp',hasParams:true,proposed:undefined},
+  {method:'notifications/initialized',protocolHeader:'2025-06-18',sessionHeader:'sess-wp',hasParams:false,proposed:undefined},
+  {method:'tools/list',protocolHeader:'2025-06-18',sessionHeader:'sess-wp',hasParams:true,proposed:undefined},
  ]);
 });
 
-test('JSON-RPC and REST upstream failures keep their error code and message in details',async()=>{
- const http400=new HostedMcp(async()=>Response.json({jsonrpc:'2.0',id:1,error:{code:-32022,message:'Unsupported protocol version'}},{status:400}),'notion');
- await assert.rejects(()=>http400.tools({accessToken:'tok'}),(error:any)=>{
-  assert.equal(error.code,'upstream_error');
-  assert.equal(error.details.upstream_status,400);
-  assert.equal(error.details.upstream_error,'-32022');
-  assert.equal(error.details.upstream_error_description,'Unsupported protocol version');
-  return true;
- });
- const rpc200=new HostedMcp(async()=>Response.json({jsonrpc:'2.0',id:1,error:{code:-32602,message:'Invalid params'}},{status:200}),'notion');
- await assert.rejects(()=>rpc200.tools({accessToken:'tok'}),(error:any)=>{
-  assert.equal(error.code,'mcp_protocol_error');
-  assert.equal(error.details.upstream_error,'-32602');
-  assert.equal(error.details.upstream_error_description,'Invalid params');
-  return true;
- });
+test('HTTP and JSON-RPC failures keep bounded codes without echoed client details', async () => {
+  for (const status of [200, 400]) {
+    for (const code of [-32022, 'secret'.repeat(1000), 123456789]) {
+      const mcp = new HostedMcp(async () => Response.json({
+        jsonrpc: '2.0', id: 1, error: { code, message: 'Client connany is unsupported' },
+      }, { status }));
+      await assert.rejects(() => mcp.tools({ accessToken: 'tok' }), (error: any) => {
+        assert.equal(error.code, status === 200 ? 'mcp_protocol_error' : 'upstream_error');
+        assert.deepEqual(error.details, {
+          ...(status === 400 ? { upstream_status: 400 } : {}),
+          ...(code === -32022 ? { upstream_error: '-32022' } : {}),
+        });
+        return true;
+      });
+    }
+  }
+});
+
+test('token errors never return echoed credentials, including on refresh', async () => {
+  const client = { clientId: 'app', clientSecret: '', authMethod: 'none' as const };
+  for (const error of ['invalid_grant', 'untrusted', { message: 'echo' }]) {
+    const mcp = new HostedMcp(async (_url, init) => {
+      const token = new URLSearchParams(String(init?.body)).get('refresh_token');
+      return Response.json({ error, message: token, error_description: token, code: token }, { status: 400 });
+    });
+    const reauth = error === 'invalid_grant';
+    await assert.rejects(() => mcp.token(client, { grant_type: 'refresh_token', refresh_token: 'test-marker' }), (e: any) => {
+      assert.equal(e.code, reauth ? 'reauth_required' : 'upstream_error');
+      assert.deepEqual(e.details, reauth ? { upstream_status: 400, upstream_error: 'invalid_grant' } : { upstream_status: 400 });
+      return true;
+    });
+  }
+  const runtime = new ConnectorRuntime(config, async () =>
+    Response.json({ error: { message: 'echoed secret' } }, { status: 400 }));
+  await assert.rejects(() => runtime.refresh('slack', { accessToken: 'test', refreshToken: 'rt' }), (e: any) => {
+    assert.deepEqual(e.details, { upstream_status: 400 });
+    return true;
+  });
 });

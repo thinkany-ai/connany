@@ -4,6 +4,16 @@ import { connector as definition, type AnyConnector, type ClientAuthMethod } fro
 
 export interface McpClient { clientId: string; clientSecret: string; authMethod: ClientAuthMethod }
 
+// A remote server can echo credentials or client metadata in any string field.
+// Only propagate the reserved JSON-RPC error range, never arbitrary error text.
+function rpcDetails(code: unknown) {
+  return typeof code === 'number' && Number.isInteger(code) && code >= -32768 && code <= -32000
+    ? { upstream_error: String(code) } : {};
+}
+
+const oauthErrors = new Set(['invalid_grant', 'invalid_client', 'invalid_request', 'invalid_scope',
+  'invalid_redirect_uri', 'invalid_client_metadata', 'unauthorized_client', 'unsupported_grant_type']);
+
 export class HostedMcp {
   constructor(private fetcher: Fetcher = fetch, private connector: AnyConnector = 'notion') {}
   private get spec() { return definition(this.connector).mcp!; }
@@ -24,13 +34,13 @@ export class HostedMcp {
     catch { throw new UpstreamError('upstream_unavailable'); }
     if (!response.ok) {
       const body = await response.json().catch(() => ({})) as any;
-      // OAuth, JSON-RPC and REST error fields help diagnose upstream failures; they carry no secrets.
-      const describe = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim().slice(0, 300) : undefined;
-      const rpcError = body?.error && typeof body.error === 'object' ? body.error : undefined;
-      const upstreamError = describe(body.error) ?? (typeof rpcError?.code === 'number' || typeof rpcError?.code === 'string' ? String(rpcError.code) : describe(body.code));
-      const upstreamDesc = describe(body.error_description) ?? describe(rpcError?.message) ?? describe(body.message);
-      throw new UpstreamError(body.error === 'invalid_grant' ? 'reauth_required' : 'upstream_error', response.status === 401 || body.error === 'invalid_grant' ? 401 : response.status === 429 ? 429 : 502,
-        { upstream_status: response.status, ...(upstreamError ? { upstream_error: upstreamError } : {}), ...(upstreamDesc ? { upstream_error_description: upstreamDesc } : {}) });
+      const error = body?.error;
+      const reauth = error === 'invalid_grant';
+      const status = response.status === 401 || reauth ? 401 : response.status === 429 ? 429 : 502;
+      throw new UpstreamError(reauth ? 'reauth_required' : 'upstream_error', status, {
+        upstream_status: response.status,
+        ...(oauthErrors.has(error) ? { upstream_error: error } : rpcDetails(error?.code)),
+      });
     }
     return response;
   }
@@ -89,11 +99,7 @@ export class HostedMcp {
       const sse = response.headers.get('content-type')?.includes('text/event-stream');
       const unwrap = (value: any) => {
         if (value.id !== id || value.jsonrpc !== '2.0') throw new UpstreamError('invalid_mcp_response');
-        if (value.error) {
-          const code = typeof value.error?.code === 'number' || typeof value.error?.code === 'string' ? String(value.error.code) : undefined;
-          const desc = typeof value.error?.message === 'string' && value.error.message.trim() ? value.error.message.trim().slice(0, 300) : undefined;
-          throw new UpstreamError('mcp_protocol_error', 502, { ...(code ? { upstream_error: code } : {}), ...(desc ? { upstream_error_description: desc } : {}) });
-        }
+        if (value.error) throw new UpstreamError('mcp_protocol_error', 502, rpcDetails(value.error.code));
         if (!value.result) throw new UpstreamError('invalid_mcp_response');
         return value.result;
       };
